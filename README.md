@@ -148,3 +148,132 @@ To choose differently, add one of these:
 ```
 
 `scripts/run_zero_shot_ctrate.py` reads from exactly these paths.
+
+
+## Running CT-CLIP from start to finish
+
+This runs CT-CLIP zero-shot on the CT-RATE validation scans, chooses a threshold for each of the 18 findings, and sorts every scan into positive / negative per finding. It assumes the data has been downloaded as in **Downloading the CT-RATE data** above.
+
+```
+CT volumes ──► run_zero_shot_ctrate.py ──► scores (0–1) per scan per finding
+                                               │
+                         ctclip_thresholds.py fit   ──► one threshold per finding + performance
+                         ctclip_thresholds.py apply ──► positive / negative per scan per finding
+```
+
+### 1. Start the container and set up the environment
+
+On AXIS03 (outside the container):
+
+```bash
+cd ~/ct-rate-project
+docker compose -f docker-compose-ctrate.yml up -d     # start it (skip if already running)
+docker exec -it ct-rate-project bash                  # open a shell inside it
+```
+
+Inside the container:
+
+```bash
+source /workspace/home/venv/bin/activate
+export PYTHONPATH=/workspace/src/CT-CLIP/scripts:$PYTHONPATH
+```
+
+The `PYTHONPATH` line is needed every time the container restarts, unless it is in `~/.bashrc`. Check that the GPU is visible (it should print `True`):
+
+```bash
+python -c "import torch; print(torch.cuda.is_available())"
+```
+
+### 2. Check the scans are all there
+
+```bash
+find /workspace/data/dataset/valid -name "*.nii.gz" | wc -l
+```
+
+For the full validation set this should be **1564**, one reconstruction per scan. CT-CLIP runs on *every* `.nii.gz` file in that folder, so extra files (e.g. second reconstructions from an earlier download) will be included too.
+
+### 3. Run CT-CLIP (scores)
+
+In `scripts/run_zero_shot_ctrate.py`, set `results_folder` to a **new folder for each run**, so earlier results aren't overwritten:
+
+```python
+results_folder='/workspace/data/results/inference_zeroshot_full/'
+```
+
+The other paths in that file (checkpoint, `data_folder`, reports, metadata, labels) already point at the right places. Then run it in the background, so it keeps going if VS Code or SSH disconnects:
+
+```bash
+cd /workspace/src/scripts
+nohup python run_zero_shot_ctrate.py > zeroshot_full.log 2>&1 &
+tail -f zeroshot_full.log        # Ctrl+C stops watching; the run keeps going
+```
+
+On 1,564 scans this takes hours. Results are written **only at the very end**, so don't stop it partway. The many `test all pooling` lines in the log are a print statement in CT-CLIP's own code and are harmless.
+
+When it finishes, the results folder contains:
+
+| File | What it is |
+|---|---|
+| `predicted_weights.npz` | CT-CLIP's score (0–1) for each scan × finding |
+| `labels_weights.npz` | CT-RATE's reference labels (1 = present in the report), same order |
+| `accessions.txt` | the scan names, in the same row order |
+| `aurocs.xlsx` | AUROC per finding, computed by CT-CLIP's own code |
+
+### 4. Fit thresholds (and measure performance)
+
+A score isn't a yes/no answer until it's compared to a threshold. `ctclip_thresholds.py fit` chooses one threshold per finding:
+
+```bash
+python ctclip_thresholds.py fit \
+    --results-dir /workspace/data/results/inference_zeroshot_full \
+    --out-dir     /workspace/src/results/thresholds_full
+```
+
+What it does:
+- Splits the scans **by patient** into a calibration set (10%, about 130 patients) and an evaluation set (the other 90%). Splitting by patient keeps all of one patient's scans on the same side.
+- On the calibration set only, picks each finding's threshold at the point on the ROC curve closest to the top-left corner. This is the rule the CT-RATE paper uses. A scan is **positive if its score ≥ the threshold**.
+- Applies those thresholds to the evaluation set and measures performance there. Because the evaluation scans weren't used to choose the thresholds, these numbers are fair.
+
+| Output | What it is |
+|---|---|
+| `thresholds.csv` | one threshold per finding. **This is the file you reuse** |
+| `metrics_eval.csv` | per finding on the evaluation set: AUROC (vs the paper's value), sensitivity, specificity, precision, F1, accuracy, TP/FP/TN/FN, bootstrap standard deviations |
+| `calls_eval.csv`, `scores_eval.csv` | positive/negative calls and raw scores for the evaluation scans, with labels |
+| `split.csv` | which scans were calibration vs evaluation |
+| `run_info.json` | settings, counts and date |
+
+Options: `--calib-frac 0.2` for a 20% calibration set, `--seed N` for a different random split. The same seed always gives the same split.
+
+### 5. Sort every scan into positive / negative
+
+Apply the thresholds to **all** scans:
+
+```bash
+python ctclip_thresholds.py apply \
+    --results-dir /workspace/data/results/inference_zeroshot_full \
+    --thresholds  /workspace/src/results/thresholds_full/thresholds.csv \
+    --out-dir     /workspace/src/results/calls_full
+```
+
+`calls_full/calls.csv` has one row per scan and one column per finding: **1 = called positive, 0 = called negative**. The `(label)` columns next to them are CT-RATE's reference labels. `scores.csv` has the raw scores.
+
+For example, to list every scan called positive for lung nodule:
+
+```bash
+python -c "import pandas as pd; c = pd.read_csv('/workspace/src/results/calls_full/calls.csv'); \
+print(c.loc[c['Lung nodule'] == 1, 'volume'].to_string(index=False))"
+```
+
+**Performance numbers:** `apply` also writes `metrics.csv`, but it includes the calibration scans the thresholds were fitted on, so it's slightly optimistic. Report performance from `metrics_eval.csv` (step 4).
+
+`apply` also works on new data: run CT-CLIP on another dataset (step 3 with a new `data_folder` and `results_folder`) and apply the **same** `thresholds.csv`. Thresholds are only valid for the same checkpoint, prompts and preprocessing.
+
+### Where everything ends up
+
+| Location | Contents |
+|---|---|
+| `/workspace/data/results/inference_zeroshot_full/` | raw CT-CLIP scores (step 3) |
+| `/workspace/src/results/thresholds_full/` | thresholds and performance (step 4) |
+| `/workspace/src/results/calls_full/` | positive/negative calls for every scan (step 5) |
+
+`/workspace/src/results/` is inside this repo, so thresholds and calls can be committed; the large raw results under `/workspace/data` are not.
