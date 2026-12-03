@@ -152,13 +152,14 @@ To choose differently, add one of these:
 
 ## Running CT-CLIP from start to finish
 
-This runs CT-CLIP zero-shot on the CT-RATE validation scans, chooses a threshold for each of the 18 findings, and sorts every scan into positive / negative per finding. It assumes the data has been downloaded as in **Downloading the CT-RATE data** above.
+This runs CT-CLIP zero-shot on the CT-RATE validation volumes, checks the result against the paper, chooses a threshold for each of the 18 findings, and sorts every volume into positive / negative per finding. It assumes the data has been downloaded as in **Downloading the CT-RATE data** above.
 
 ```
-CT volumes ──► run_zero_shot_ctrate.py ──► scores (0–1) per scan per finding
-                                               │
-                         ctclip_thresholds.py fit   ──► one threshold per finding + performance
-                         ctclip_thresholds.py apply ──► positive / negative per scan per finding
+valid_fixed volumes ──► run_zero_shot_ctrate.py ──► scores (0–1) per volume per finding
+  (prepared with ctclip_preprocess.py, "hu")             │
+                                     compare_paper_auroc.py     ──► AUROC vs the CT-RATE paper
+                                     ctclip_thresholds.py fit   ──► one threshold per finding + performance
+                                     ctclip_thresholds.py apply ──► positive / negative per volume per finding
 ```
 
 ### 1. Start the container and set up the environment
@@ -184,96 +185,156 @@ The `PYTHONPATH` line is needed every time the container restarts, unless it is 
 python -c "import torch; print(torch.cuda.is_available())"
 ```
 
-### 2. Check the scans are all there
+If `nvidia-smi` inside the container fails with `Failed to initialize NVML: Unknown Error`, the container has lost access to the GPU, which can happen after system changes on the host. Restart it from AXIS03 with `docker restart ct-rate-project`, after checking that nothing important is running inside it.
+
+### 2. Check the volumes are all there
 
 ```bash
-find /workspace/data/dataset/valid -name "*.nii.gz" | wc -l
+find /workspace/data/hf/dataset/valid_fixed -name "*.nii.gz" | wc -l
 ```
 
-For the full validation set this should be **1564**, one reconstruction per scan. CT-CLIP runs on *every* `.nii.gz` file in that folder, so extra files (e.g. second reconstructions from an earlier download) will be included too.
+For the full validation set this should be **3039**. CT-CLIP runs on *every* `.nii.gz` file in `data_folder`, so any extra files will be included too.
 
 ### 3. Run CT-CLIP (scores)
 
-In `scripts/run_zero_shot_ctrate.py`, set `results_folder` to a **new folder for each run**, so earlier results aren't overwritten:
+The settings are at the bottom of `scripts/run_zero_shot_ctrate.py`:
 
 ```python
-results_folder='/workspace/data/results/inference_zeroshot_full/'
+from ctclip_preprocess import install
+install("hu")          # valid_fixed files are already in HU: don't apply the CSV rescale again
+
+inference = CTClipInference(
+    clip,
+    data_folder    = '/workspace/data/hf/dataset/valid_fixed',
+    reports_file   = '/workspace/data/hf/dataset/radiology_text_reports/validation_reports.csv',
+    meta_file      = '/workspace/data/hf/dataset/metadata/validation_metadata.csv',
+    labels         = '/workspace/data/hf/dataset/multi_abnormality_labels/valid_predicted_labels.csv',
+    results_folder = '/workspace/data/results/inference_zeroshot_valid_fixed/',
+)
 ```
 
-The other paths in that file (checkpoint, `data_folder`, reports, metadata, labels) already point at the right places. Then run it in the background, so it keeps going if VS Code or SSH disconnects:
+- **Use a new `results_folder` for each run,** so earlier results aren't overwritten.
+- **`install(...)` must come before `CTClipInference(...)`.** See **How volumes are prepared** below for what it does and which variant to use.
+
+Run it in the background, so it keeps going if VS Code or SSH disconnects:
 
 ```bash
 cd /workspace/src/scripts
-nohup python run_zero_shot_ctrate.py > zeroshot_full.log 2>&1 &
-tail -f zeroshot_full.log        # Ctrl+C stops watching; the run keeps going
+nohup python run_zero_shot_ctrate.py > zeroshot_valid_fixed.log 2>&1 &
+head -8 zeroshot_valid_fixed.log      # should show: CT-CLIP will prepare volumes with variant 'hu'
+tail -f zeroshot_valid_fixed.log      # Ctrl+C stops watching; the run keeps going
 ```
 
-On 1,564 scans this takes hours. Results are written **only at the very end**, so don't stop it partway. The many `test all pooling` lines in the log are a print statement in CT-CLIP's own code and are harmless.
+On 3,039 volumes this takes about 1.5–2 hours. **Results are written only at the very end**, so a run that is stopped or killed partway (for example by a container or machine restart) saves nothing and has to start again. The many `test all pooling` lines in the log are a print statement in CT-CLIP's own code and are harmless; `grep -c "test all pooling" zeroshot_valid_fixed.log` gives a rough count of volumes done.
 
-When it finishes, the results folder contains:
+It has finished when the log ends with `Inference complete` and the results folder contains:
 
 | File | What it is |
 |---|---|
-| `predicted_weights.npz` | CT-CLIP's score (0–1) for each scan × finding |
+| `predicted_weights.npz` | CT-CLIP's score (0–1) for each volume × finding |
 | `labels_weights.npz` | CT-RATE's reference labels (1 = present in the report), same order |
-| `accessions.txt` | the scan names, in the same row order |
+| `accessions.txt` | the volume names, in the same row order |
 | `aurocs.xlsx` | AUROC per finding, computed by CT-CLIP's own code |
 
-### 4. Fit thresholds (and measure performance)
+### 4. Compare with the paper
+
+```bash
+python compare_paper_auroc.py --results-dir /workspace/data/results/inference_zeroshot_valid_fixed
+```
+
+This prints each finding's AUROC computed two ways: on **all volumes** (3,039), and on **one reconstruction per scan** (the 1,564 scans the paper counts). It shows them next to the CT-RATE paper's zero-shot values (Extended Data Fig. 3; mean 0.73), and saves the table as `auroc_vs_paper.csv` in the results folder. AUROC doesn't depend on any threshold, so this is the cleanest check that the pipeline reproduces the paper.
+
+### 5. Fit thresholds (and measure performance)
 
 A score isn't a yes/no answer until it's compared to a threshold. `ctclip_thresholds.py fit` chooses one threshold per finding:
 
 ```bash
 python ctclip_thresholds.py fit \
-    --results-dir /workspace/data/results/inference_zeroshot_full \
-    --out-dir     /workspace/src/results/thresholds_full
+    --results-dir /workspace/data/results/inference_zeroshot_valid_fixed \
+    --out-dir     /workspace/src/results/thresholds_valid_fixed
 ```
 
 What it does:
-- Splits the scans **by patient** into a calibration set (10%, about 130 patients) and an evaluation set (the other 90%). Splitting by patient keeps all of one patient's scans on the same side.
-- On the calibration set only, picks each finding's threshold at the point on the ROC curve closest to the top-left corner. This is the rule the CT-RATE paper uses. A scan is **positive if its score ≥ the threshold**.
-- Applies those thresholds to the evaluation set and measures performance there. Because the evaluation scans weren't used to choose the thresholds, these numbers are fair.
+- Splits the volumes **by patient** into a calibration set (10% of patients) and an evaluation set (the other 90%). Splitting by patient keeps all of one patient's scans and reconstructions on the same side.
+- On the calibration set only, picks each finding's threshold at the point on the ROC curve closest to the top-left corner. This is the rule the CT-RATE paper describes (thresholds chosen on 10% of the validation set). A volume is **positive if its score ≥ the threshold**.
+- Applies those thresholds to the evaluation set and measures performance there. Because the evaluation volumes weren't used to choose the thresholds, these numbers are fair.
 
 | Output | What it is |
 |---|---|
 | `thresholds.csv` | one threshold per finding. **This is the file you reuse** |
 | `metrics_eval.csv` | per finding on the evaluation set: AUROC (vs the paper's value), sensitivity, specificity, precision, F1, accuracy, TP/FP/TN/FN, bootstrap standard deviations |
-| `calls_eval.csv`, `scores_eval.csv` | positive/negative calls and raw scores for the evaluation scans, with labels |
-| `split.csv` | which scans were calibration vs evaluation |
+| `calls_eval.csv`, `scores_eval.csv` | positive/negative calls and raw scores for the evaluation volumes, with labels |
+| `split.csv` | which volumes were calibration vs evaluation |
 | `run_info.json` | settings, counts and date |
 
 Options: `--calib-frac 0.2` for a 20% calibration set, `--seed N` for a different random split. The same seed always gives the same split.
 
-### 5. Sort every scan into positive / negative
+### 6. Sort every volume into positive / negative
 
-Apply the thresholds to **all** scans:
+Apply the thresholds to **all** volumes:
 
 ```bash
 python ctclip_thresholds.py apply \
-    --results-dir /workspace/data/results/inference_zeroshot_full \
-    --thresholds  /workspace/src/results/thresholds_full/thresholds.csv \
-    --out-dir     /workspace/src/results/calls_full
+    --results-dir /workspace/data/results/inference_zeroshot_valid_fixed \
+    --thresholds  /workspace/src/results/thresholds_valid_fixed/thresholds.csv \
+    --out-dir     /workspace/src/results/calls_valid_fixed
 ```
 
-`calls_full/calls.csv` has one row per scan and one column per finding: **1 = called positive, 0 = called negative**. The `(label)` columns next to them are CT-RATE's reference labels. `scores.csv` has the raw scores.
+`calls_valid_fixed/calls.csv` has one row per volume and one column per finding: **1 = called positive, 0 = called negative**. The `(label)` columns next to them are CT-RATE's reference labels. `scores.csv` has the raw scores.
 
-For example, to list every scan called positive for lung nodule:
+For example, to list every volume called positive for lung nodule:
 
 ```bash
-python -c "import pandas as pd; c = pd.read_csv('/workspace/src/results/calls_full/calls.csv'); \
+python -c "import pandas as pd; c = pd.read_csv('/workspace/src/results/calls_valid_fixed/calls.csv'); \
 print(c.loc[c['Lung nodule'] == 1, 'volume'].to_string(index=False))"
 ```
 
-**Performance numbers:** `apply` also writes `metrics.csv`, but it includes the calibration scans the thresholds were fitted on, so it's slightly optimistic. Report performance from `metrics_eval.csv` (step 4).
+**Performance numbers:** `apply` also writes `metrics.csv`, but it includes the calibration volumes the thresholds were fitted on, so it's slightly optimistic. Report performance from `metrics_eval.csv` (step 5).
 
 `apply` also works on new data: run CT-CLIP on another dataset (step 3 with a new `data_folder` and `results_folder`) and apply the **same** `thresholds.csv`. Thresholds are only valid for the same checkpoint, prompts and preprocessing.
+
+### How volumes are prepared (`ctclip_preprocess.py`)
+
+CT-CLIP turns every volume into the same form before scoring it:
+1. Convert to Hounsfield units: `value × RescaleSlope + RescaleIntercept`, both from the metadata CSV.
+2. Clip to −1000…1000 HU.
+3. Resample to 0.75 × 0.75 × 1.5 mm, using the voxel spacing from the metadata CSV.
+4. Divide by 1000, and crop or pad to 480 × 480 × 240.
+
+Step 1 is written for the original `valid` files. The `valid_fixed` files are **already in HU**, so CT-CLIP's unmodified code converts them twice. Every value drops by about 1,024 HU, and after clipping, lungs, fluid and soft tissue all become −1000, the same as air. Only dense material (calcium, bone, metal) survives. Run that way, CT-CLIP's mean AUROC was 0.58 instead of the paper's 0.73. Lung and fluid findings were near chance; calcification and medical material kept some signal.
+
+`scripts/ctclip_preprocess.py` is a copy of CT-CLIP's preparation code with switches. `install(variant)` makes CT-CLIP use it for the rest of the run. CT-CLIP's own files are not edited: the `CT-CLIP/` folder is a separate clone that this repo doesn't track.
+
+| Variant | HU conversion (step 1) | Voxel spacing (step 3) from | Use for |
+|---|---|---|---|
+| `original` | CSV slope/intercept | CSV | original `valid` files (same as CT-CLIP unmodified) |
+| `hu` | none: values already HU | CSV | **`valid_fixed` files (what we use)** |
+| `hu_header` | none | the file's own header | experiment |
+| `original_header` | CSV slope/intercept | the file's own header | experiment |
+
+**How `hu` was verified:**
+1. `scripts/compare_preprocessing.py` prepares volumes that exist in both versions: the original file the original way, and the fixed file with each variant. It reports the mean difference in HU, and saves side-by-side pictures. For 10 volumes, `hu` gave a **0 HU difference**, while CT-CLIP's unmodified preparation was hundreds of HU off.
+2. CT-CLIP's scores on those 10 fixed volumes matched a run on the original files.
+3. On all 3,039 volumes, AUROC matches the paper.
+
+To repeat the check:
+
+```bash
+python compare_preprocessing.py \
+    --v1-folder    /workspace/data/dataset/valid \
+    --fixed-folder /workspace/data/hf/dataset/valid_fixed \
+    --meta         /workspace/data/hf/dataset/metadata/validation_metadata.csv \
+    --out          /workspace/src/results/preprocessing_check
+```
+
+This needs a few volumes downloaded from the original `valid` folder as well (`select_cohort.py` with `--folder valid`).
 
 ### Where everything ends up
 
 | Location | Contents |
 |---|---|
-| `/workspace/data/results/inference_zeroshot_full/` | raw CT-CLIP scores (step 3) |
-| `/workspace/src/results/thresholds_full/` | thresholds and performance (step 4) |
-| `/workspace/src/results/calls_full/` | positive/negative calls for every scan (step 5) |
+| `/workspace/data/results/inference_zeroshot_valid_fixed/` | raw CT-CLIP scores (step 3) and `auroc_vs_paper.csv` (step 4) |
+| `/workspace/src/results/thresholds_valid_fixed/` | thresholds and performance (step 5) |
+| `/workspace/src/results/calls_valid_fixed/` | positive/negative calls for every volume (step 6) |
 
 `/workspace/src/results/` is inside this repo, so thresholds and calls can be committed; the large raw results under `/workspace/data` are not.
