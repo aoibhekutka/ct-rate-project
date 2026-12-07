@@ -338,3 +338,255 @@ This needs a few volumes downloaded from the original `valid` folder as well (`s
 | `/workspace/src/results/calls_valid_fixed/` | positive/negative calls for every volume (step 6) |
 
 `/workspace/src/results/` is inside this repo, so thresholds and calls can be committed; the large raw results under `/workspace/data` are not.
+
+
+## CT-CHAT
+
+CT-CHAT ([repo](https://github.com/ibrahimethemhamamci/CT-CHAT)) is the vision-language chat model from the CT-RATE paper. It combines CT-CLIP's image encoder with a large language model (here Llama 3.1 8B) and can generate radiology reports or answer questions about a chest CT. This project uses it for **inference only** on the CT-RATE validation set (`valid_fixed`, 3,035 volumes).
+
+**Status:**
+- [x] environment set up
+- [x] weights downloaded
+- [x] all 3,035 validation volumes encoded
+- [x] batch inference tested on 2 volumes
+- [ ] full batch run
+- [ ] scoring
+
+### Overview of the pipeline
+
+```
+.nii.gz volume ─► CT-CLIP image encoder ─► patch embeddings (.npz) ─► projector + Llama 3.1 8B (with CT-CHAT LoRA) ─► text
+                  (clip_visual_encoder.pth)  (1, 24, 24, 24, 512)       (non_lora_trainables.bin + adapter + base model)
+```
+
+1. **Encode** (once per volume): CT-CLIP's image encoder turns each scan into a 24×24×24 grid of patch features, 512 numbers per patch, saved as `.npz`. These are taken **before** CT-CLIP's latent projection, so the single-vector embeddings from the CT-CLIP zero-shot run can't be reused.
+2. **Generate**: the projector converts the patch features into "visual tokens", which go into Llama at the position of the `<image>` placeholder in the prompt. Llama, with CT-CHAT's LoRA weights merged in, writes the answer.
+
+### Hardware
+
+- AXIS03 (shared machine): 2× NVIDIA RTX 4090, 24 GB each. Other users run jobs on both cards, so check free memory before starting anything:
+  `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv`
+- Only the 8B model fits (70B would need about 140 GB).
+- Memory needed: CT-CHAT 8B in fp16 needs about 17 GB on one card (about 9 GB with `--load-8bit`, about 6 GB with `--load-4bit`). The CT-CLIP encoder needs about 7.7 GB.
+- `CUDA_VISIBLE_DEVICES=N` chooses the card. Inside the program that card is renumbered `0`, so an error saying "GPU 0" may refer to physical GPU 1.
+
+### Environment
+
+CT-CHAT pins package versions that conflict with the CT-CLIP setup, so it has its own virtual environment. There's no conda in the container, so it's a `venv`.
+
+- Location: `/workspace/home/envs/ctchat` (inside `/workspace`, so it survives container rebuilds)
+- Python: **3.10.12** (the container's Python). The CT-CHAT README asks for 3.12, but everything installs and runs on 3.10.
+- Use it: `source /workspace/home/envs/ctchat/bin/activate`, or call `/workspace/home/envs/ctchat/bin/python` directly (the commands below use `PY=/workspace/home/envs/ctchat/bin/python`)
+- CT-CLIP's environment (`/workspace/home/venv`) is separate and unchanged.
+
+**NumPy must stay at 1.26.4.** Installing current versions of `gradio`/`bitsandbytes`/`accelerate` silently upgraded NumPy to 2.x. That broke `scikit-learn==1.2.2` ("numpy.dtype size changed... Expected 96 from C header, got 88"). `ctchat_constraints.txt` pins NumPy, so **every `pip install` in this environment should include `-c /workspace/src/ctchat_constraints.txt`**.
+
+Install:
+
+```bash
+python3 -m venv /workspace/home/envs/ctchat
+PY=/workspace/home/envs/ctchat/bin/python
+$PY -m pip install --upgrade pip
+$PY -m pip install torch==2.4.0 torchvision==0.19.0 --index-url https://download.pytorch.org/whl/cu124
+$PY -m pip install transformers==4.44.0 scipy==1.14.0 scikit-learn==1.2.2 pandas==2.2.2 numpy==1.26.4 \
+    accelerate peft sentencepiece gradio nibabel huggingface_hub einops einops-exts bitsandbytes \
+    -c /workspace/src/ctchat_constraints.txt
+$PY -m pip install "opencv-python<5" -c /workspace/src/ctchat_constraints.txt   # 5.x requires NumPy 2
+cd /workspace/src/CT-CLIP/transformer_maskgit && $PY -m pip install -e .
+cd /workspace/src/CT-CLIP/CT_CLIP && $PY -m pip install -e .
+$PY -m pip check    # should print "No broken requirements found."
+```
+
+- `einops-exts` isn't in CT-CHAT's README but is needed (by the projector, `coca_attentional_pooler.py`).
+- **Not needed for inference** (imported only by training code or unused servers): `deepspeed`, `flash_attn`, `xformers`, `sglang`, `s2wrapper`.
+- Exact installed versions: `ctchat_requirements.txt` (`$PY -m pip freeze`).
+
+### Code
+
+- `CT-CHAT/`: the official repo as a git submodule (commit `33c9b973bf1babb3b79b5ffd8ae45948e758a3f2`), plus local fixes in `patches/ctchat_fixes.patch` (below)
+- `scripts/encode_all.py`: batch encoding wrapper (see Encoding)
+- `scripts/ctchat_batch.py`: batch inference (see Inference)
+- `scripts/prompts.json`: the prompts used for inference
+
+**Fixes made to CT-CHAT's code.** The repo doesn't run as published. After cloning the submodule, apply them with `git -C CT-CHAT apply ../patches/ctchat_fixes.patch`:
+
+1. `llava/model/multimodal_encoder/builder.py`: broken import. It imports `CLIPVisionTower` from `.ct_clip`, which doesn't exist. The class is in `clip_encoder.py`, so `from .ct_clip import CLIPVisionTower` was changed to `from .clip_encoder import CLIPVisionTower`.
+2. `llava/model/builder.py` (LoRA branch of `load_pretrained_model`): vocabulary size mismatch. The loader adds `<pad>` and resizes the model's embeddings (128,257), then adds the 4 answer-type tokens to the tokenizer **without** resizing again. CT-CHAT's saved weights have 128,261 rows, so loading fails with `size mismatch for model.embed_tokens.weight`. Fix: added `model.resize_token_embeddings(len(tokenizer))` directly after the four `tokenizer.add_tokens(...)` lines.
+
+**Other setup the code needs:**
+
+- **Model folder name.** LLaVA's loader picks the model type from the folder name: it needs both `llava` and `lora` in the name to build the vision-language model. Under its original name (`llama_3.1_8b`) it silently loads text-only Llama, which can't see the scan (log shows only "Loading LoRA weights / Merging weights / Convert to FP16"), and `generate()` fails with "model_kwargs are not used by the model: ['images', 'image_sizes']". So the adapter folder is symlinked:
+  ```bash
+  ln -s /workspace/data/models/CT-CHAT/llama_3.1_8b /workspace/data/models/CT-CHAT/llava-llama3.1-8b-lora
+  ```
+  Always use the `llava-llama3.1-8b-lora` path. A correct load prints "Loading LLaVA from base model... / Loading additional LLaVA weights... / Loading LoRA weights... / Merging LoRA weights...".
+- **Chat page example file.** `gradio_web_server.py` expects `llava/serve/examples/example_ct.nii.gz`, which isn't in the repo. A validation scan is symlinked there:
+  ```bash
+  mkdir -p CT-CHAT/llava/serve/examples
+  ln -s /workspace/data/hf/dataset/valid_fixed/valid_1/valid_1_a/valid_1_a_1.nii.gz CT-CHAT/llava/serve/examples/example_ct.nii.gz
+  ```
+
+**Known quirks (not fixed):**
+- The short-answer token is misspelled `<short_answe>` in CT-CHAT's code and tokenizer, so it doesn't match the `<short_answer>` used in the training questions. Short-answer mode is not used here.
+- CT-CHAT's `config.json` has `model_type: "llava_lama"` (typo). This only causes a harmless warning.
+- `llava/serve/send_validation.sh` is the authors' SLURM job script (2× A100 80 GB). It isn't used here.
+
+### Model weights
+
+All stored under `/workspace/data/models/` (outside the repo).
+
+| What | Source | Local path |
+|---|---|---|
+| CT-CHAT LoRA adapter, projector and tokenizer (Llama 3.1 8B) | CT-RATE HF dataset repo, `models/CT-CHAT/llama_3.1_8b/` (training checkpoint folder `global_step*/` excluded), about 1.7 GB | `/workspace/data/models/CT-CHAT/llama_3.1_8b/` (use via the symlink `llava-llama3.1-8b-lora`) |
+| Base LLM | `meta-llama/Meta-Llama-3.1-8B-Instruct` (named in the adapter's `adapter_config.json`; now listed on HF as `meta-llama/Llama-3.1-8B-Instruct`). Gated: accept Meta's license on HF. `original/` excluded. About 16 GB. | `/workspace/data/models/llama-3.1-8b/` |
+| CT-CLIP image encoder only | Extracted from the CT-CLIP checkpoint used for zero-shot (`CT-CLIP_v2.pt`): keys starting with `visual_transformer.`, prefix removed | `/workspace/data/ctchat_work/CT_CLIP_encoder/clip_visual_encoder.pth` |
+| VQA validation questions | CT-RATE HF dataset repo, `dataset/vqa/valid_vqa.json` (used to choose the prompt wording) | `/workspace/data/hf/dataset/vqa/valid_vqa.json` |
+
+```bash
+hf download ibrahimhamamci/CT-RATE --repo-type dataset \
+  --include "models/CT-CHAT/llama_3.1_8b/*" --exclude "models/CT-CHAT/llama_3.1_8b/global_step*/*" \
+  --local-dir /workspace/data
+hf download meta-llama/Llama-3.1-8B-Instruct --exclude "original/*" --local-dir /workspace/data/models/llama-3.1-8b
+$PY -c "from huggingface_hub import hf_hub_download; print(hf_hub_download('ibrahimhamamci/CT-RATE', \
+  'dataset/vqa/valid_vqa.json', repo_type='dataset', local_dir='/workspace/data/hf'))"
+```
+
+Encoder extraction:
+
+```python
+import torch
+sd = torch.load("<CT-CLIP checkpoint>.pt", map_location="cpu")
+sd = sd.get("state_dict", sd)
+sd = {k.removeprefix("module."): v for k, v in sd.items()}
+vis = {k[len("visual_transformer."):]: v for k, v in sd.items() if k.startswith("visual_transformer.")}
+torch.save(vis, "/workspace/data/ctchat_work/CT_CLIP_encoder/clip_visual_encoder.pth")
+```
+
+### Encoding (done: 3,035 validation volumes)
+
+`encode_script.py` (unmodified) does the following for each volume:
+- clip to [-1000, 1000] HU
+- resample to 0.75 × 0.75 × 1.5 mm
+- crop or pad to 480 × 480 × 240
+- scale to [-1, 1]
+- run the CT-CLIP image encoder and save the patch tokens
+
+`scripts/encode_all.py` runs it for every volume:
+- passes each volume's `XYSpacing`/`ZSpacing` from `validation_metadata.csv` (the script's default spacing of 1 mm would be wrong)
+- skips volumes already encoded (resumable)
+- prints errors in the log immediately and stops after 10 consecutive failures
+- logs failures to `encode_failures.csv`
+
+- **No rescale:** the `valid_fixed` volumes are already in HU (minimum about -1000 to -1024), so slope and intercept are **not** applied (`--use-rescale` off).
+- **Output:** `/workspace/data/ctchat_work/embeddings/<VolumeName>.npz`, key `arr`, shape `(1, 24, 24, 24, 512)` float32, about 27 MB each (about 85 GB total)
+- **Speed:** about 7 s per volume on one 4090, about 6 hours in total
+
+```bash
+cd /workspace/data/ctchat_work
+CUDA_VISIBLE_DEVICES=<free GPU> nohup $PY -u /workspace/src/scripts/encode_all.py \
+  --metadata /workspace/data/hf/dataset/metadata/validation_metadata.csv \
+  --volumes  /workspace/data/hf/dataset/valid_fixed \
+  --work     /workspace/data/ctchat_work \
+  --script   /workspace/src/CT-CHAT/llava/serve/encode_script.py \
+  > encode_log.txt 2>&1 &
+```
+
+### Prompts
+
+CT-CHAT was trained on questions in this format, taken from `dataset/vqa/*.json`:
+
+```
+<image>
+<question><tag>
+```
+
+- `<image>` (first question of a conversation only) marks where the scan's visual tokens go. Without it, the model doesn't see the scan.
+- The tag at the end decides the type and length of answer, and in the training data it comes **with no space** after the question:
+
+| Tag | Answer type |
+|---|---|
+| `<report_generation>` | full report |
+| `<long_answer>` | a sentence or two |
+| `<short_answer>` | a few words (misspelled in the code, see above) |
+| `<multiple_choice>` | choose an option |
+
+`scripts/prompts.json`:
+
+```json
+{
+  "report": "<image>\nCould you write the radiology report for this chest CT scan?<report_generation>",
+  "nodule": "<image>\nAre there any nodules in the lungs?<long_answer>"
+}
+```
+
+- **report:** the most common report-generation wording in `valid_vqa.json` (148 times)
+- **nodule:** the most common nodule question (33 times). In the training data, nodule questions always use `<long_answer>`. It appears there as a follow-up question, but here every prompt is its own conversation, so `<image>` is added.
+
+### Inference
+
+`scripts/ctchat_batch.py` is based on CT-CHAT's `llava/serve/ctchat_validation_llama.py`, with the same model loading, `llama3` conversation template, image handling and `generate()` call. The differences:
+- it asks the prompts in `prompts.json` rather than replaying the whole VQA validation file
+- each prompt gets a **fresh conversation**, so the nodule answer can't see the report
+- each answer is **saved immediately** to a `.jsonl` file, and finished (volume, prompt) pairs are skipped on rerun (the original saves only at the end)
+- special tokens are stripped from the answers
+
+**Settings:**
+- temperature 0 (greedy, deterministic; the original's default)
+- `max_new_tokens` 512
+- fp16 (no 8-bit/4-bit)
+- conversation mode `llama3`
+
+```bash
+cd /workspace/data/ctchat_results
+CUDA_VISIBLE_DEVICES=<free GPU> nohup $PY -u /workspace/src/scripts/ctchat_batch.py \
+  --model-path /workspace/data/models/CT-CHAT/llava-llama3.1-8b-lora \
+  --model-base /workspace/data/models/llama-3.1-8b \
+  --embeddings /workspace/data/ctchat_work/embeddings \
+  --prompts    /workspace/src/scripts/prompts.json \
+  --out        /workspace/data/ctchat_results/valid_fixed_llama8b.jsonl \
+  > batch_log.txt 2>&1 &
+```
+
+Add `--limit 2` and a different `--out` for a test run.
+
+**Output:** one JSON line per answer (3,035 volumes × 2 prompts = 6,070 lines), with the fields `volume`, `prompt_id`, `prompt`, `answer`, `temperature`, `max_new_tokens`, `precision`, `seconds`. Read it with `pd.read_json(path, lines=True)`.
+
+The harmless warnings about `temperature`/`top_p` during generation come from Llama's default generation config. Greedy decoding ignores both settings.
+
+### Chat page (interactive)
+
+Optional, for trying individual scans. It uses the same GPU memory as batch inference, so don't run both on the same card. Run from `/workspace/src/CT-CHAT` in one terminal (the `ulimit` applies only to processes started from that terminal):
+
+```bash
+ulimit -n $(ulimit -Hn)       # avoids "Too many open files"
+PY=/workspace/home/envs/ctchat/bin/python
+nohup $PY -m llava.serve.controller --host 0.0.0.0 --port 10000 > /workspace/data/controller.log 2>&1 &
+nohup $PY -m llava.serve.gradio_web_server --controller http://localhost:10000 --model-list-mode reload > /workspace/data/gradio.log 2>&1 &
+CUDA_VISIBLE_DEVICES=<free GPU> nohup $PY -m llava.serve.model_worker --host 0.0.0.0 \
+  --controller http://localhost:10000 --port 40000 --worker http://localhost:40000 \
+  --model-path /workspace/data/models/CT-CHAT/llava-llama3.1-8b-lora \
+  --model-base /workspace/data/models/llama-3.1-8b \
+  > /workspace/data/worker.log 2>&1 &
+```
+
+- **View from AXIS08:** `ssh -L 7860:localhost:7860 aoibhe@<AXIS03 IP address>` (the hostname `axis03` no longer resolves since the machine was moved; get the IP from `echo $SSH_CONNECTION` on AXIS03, the third field), then open `http://localhost:7860`.
+- **Uploads:** the page takes `.nii.gz` uploads. `valid_fixed` scans are already in HU, so use **slope 1, intercept 0** (the page's example uses intercept -1024, which is for raw values).
+- **Answer type:** the dropdown adds the answer-type tag (with a space before it).
+- **Stop everything:** `pkill -f llava.serve`
+
+**Known issues:**
+- Gradio 6 is installed, but CT-CHAT's page was written for Gradio 4. Styling is ignored (with a warning about `theme/css/js`).
+- "Too many open files": check `ulimit -n`. If the open-file count of `gradio_web_server` keeps climbing (`ls /proc/<pid>/fd | wc -l`), install `gradio==4.16.0` with the constraints file.
+
+### Troubleshooting notes
+
+- **`torch.cuda.is_available()` is False / "Can't initialize NVML":** the container lost access to the GPUs. Restarting the container fixed it.
+- **CUDA out of memory partway through a run:** another user's job took memory on the same GPU (seen during encoding: a 16 GB job appeared on GPU 1). Move to the other card, or wait.
+- **AXIS03 shutdowns:** all long jobs are run with `nohup` (tmux isn't installed) and are resumable; rerun the same command. After a shutdown, check the newest `.npz` files load properly before resuming encoding (a file being written at the time can be damaged).
+- **`hf download <repo> <file>` not accepted:** use `huggingface_hub.hf_hub_download` from Python instead (as above).
+
+### Still to do
+
+- [ ] Full batch run on all 3,035 volumes
+- [ ] Score generated reports with the CT-RATE text classifier (18 findings) against the validation labels
+- [ ] Turn nodule answers into yes/no and compare with the lung-nodule label and with CT-CLIP
