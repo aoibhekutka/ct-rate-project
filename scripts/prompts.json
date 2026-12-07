@@ -1,0 +1,4 @@
+{
+  "report": "<image>\nCould you write the radiology report for this chest CT scan?<report_generation>",
+  "nodule": "<image>\nAre there any nodules in the lungs?<long_answer>"
+}
