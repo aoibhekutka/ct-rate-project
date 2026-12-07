@@ -1,0 +1,24 @@
+diff --git a/llava/model/builder.py b/llava/model/builder.py
+index bfe5313..3be97a3 100644
+--- a/llava/model/builder.py
++++ b/llava/model/builder.py
+@@ -75,6 +75,7 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
+             tokenizer.add_tokens(TOKEN_FOR_LONG_ANSWER, special_tokens=True)
+             tokenizer.add_tokens(TOKEN_FOR_SHORT_ANSWER, special_tokens=True)
+             tokenizer.add_tokens(TOKEN_FOR_REPORT_GENERATION, special_tokens=True)
++            model.resize_token_embeddings(len(tokenizer))
+ 
+ 
+ 
+diff --git a/llava/model/multimodal_encoder/builder.py b/llava/model/multimodal_encoder/builder.py
+index 2021a46..2b6bcb2 100644
+--- a/llava/model/multimodal_encoder/builder.py
++++ b/llava/model/multimodal_encoder/builder.py
+@@ -1,6 +1,6 @@
+ import os
+ #from .clip_encoder import CLIPVisionTower, CLIPVisionTowerS2
+-from .ct_clip import CLIPVisionTower
++from .clip_encoder import CLIPVisionTower
+ 
+ def build_vision_tower(vision_tower_cfg, **kwargs):
+ 
