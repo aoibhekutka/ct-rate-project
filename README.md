@@ -654,9 +654,130 @@ EOF
 
 - **Complete:** 6,078 answers (3,039 per prompt), no duplicates, no empty answers.
 - **Cut-off reports:** 23/3,039 reports (0.8%) reached the 512-token limit because of repetitive generation (a phrase repeated until the limit, a known failure of greedy decoding). They're kept and scored as generated. A higher limit would only lengthen the loops. The list is in `cut_off_reports.txt`.
-- **Nodule question:** CT-CHAT answered **"Yes"** for **all 3,039 volumes**, with only 16 distinct answers (2,402 identical: "Yes, there are millimetric nonspecific nodules in both lungs."). So it doesn't discriminate between volumes with and without nodules.
-  - Likely cause (to be checked): the VQA questions were generated from each report's content, so nodule questions were mostly asked about scans whose reports mention nodules, and the model learned to answer "yes".
-  - Because of this, the **report-based** nodule label (text classifier applied to the generated report) is used as CT-CHAT's main nodule prediction.
+- **Nodule question:** CT-CHAT answered **"Yes"** for **all 3,039 volumes**, with only 16 distinct answers (2,402 identical: "Yes, there are millimetric nonspecific nodules in both lungs."). So the direct question doesn't discriminate between volumes. The answer is driven by the question, not the scan (see Diagnostics). A suspected cause, **not yet checked**: the VQA questions were generated from each report's content, so nodule questions were mostly asked about scans whose reports mention nodules.
+- **Reports collapse toward one "normal" report:** only **411 distinct reports** for 3,039 volumes. Details below.
+
+#### Diagnostics: is CT-CHAT using the scan?
+
+The low variety of the reports raised the possibility of a broken pipeline (scan not reaching the model). The checks below rule that out. They show the model **does** use the scan, detects large findings, misses small ones (including lung nodules), and falls back to a generic normal report when it finds nothing clear.
+
+**1. Report variety**
+
+| | |
+|---|---|
+| Distinct reports | 411 of 3,039 |
+| Most common report | used for **752 volumes (25%)**: a completely normal chest CT ("...no nodular or infiltrative lesion is detected...", no effusion, normal heart and mediastinum) |
+| Top 10 reports | 1,827 volumes (60%) |
+| Reports used for only one volume | 237 |
+| Reports mentioning "nodul" | 76.4% |
+
+For those 752 volumes, the normal report says "no nodular lesion" while the nodule question says "yes", which confirms the direct question ignores the scan.
+
+**2. Pipeline checks**
+
+- **Projector weights load:** after `builder.py`'s key renaming, every projector tensor in `non_lora_trainables.bin` (`model.mm_projector.attn_pool.*`, `.ln.*`, `.proj.*`) and `model.embed_tokens.weight` match the model, so they load (`load_state_dict(strict=False)` would silently skip mismatches). `lm_head.weight` isn't in the file, so it stays the base Llama weights.
+- **Embeddings differ between volumes:** across 20 volumes, the cosine similarity of mean-pooled embeddings between different volumes is mean 0.82 (min 0.30, max 0.99). Values are sensible (mean about 0, std about 0.04, no NaN).
+
+**3. Image sensitivity test**
+
+One volume (A, which got a one-of-a-kind report in the full run) was run with its real embedding, all zeros and Gaussian noise (same std), alongside a second unique volume (B) and a volume that got the common normal report (N). Report prompt only, same settings as the full run. Setup and outputs: `/workspace/data/ctchat_results/sensitivity/`.
+
+| Input | Output |
+|---|---|
+| A, real | specific abnormal report (emphysema, bilateral lower-lobe atelectasis, millimetric nodules, non-contrast, atheromatous plaques) |
+| B, real | similar style, different findings (linear atelectasis, nonspecific nodules) |
+| A, zeros | breaks down completely ("TheTheThe...") |
+| A, noise | **exactly the common normal report** |
+| N, real | **exactly the common normal report** |
+
+So the scan **does** change the output, and the pipeline works. The normal report is the model's **fallback when the image features carry no recognizable abnormality**.
+
+**4. Are the normal-report volumes actually normal?**
+
+The volumes were split by whether CT-CHAT wrote the common normal report, then each group's true labels were compared (`dataset/multi_abnormality_labels/` validation labels):
+
+| | Normal report (752) | Other reports (2,287) |
+|---|---|---|
+| Truly normal (0 of 18 findings) | **13.8%** | 10.6% |
+| Mean number of true findings | **2.78** | 3.69 |
+
+The normal report is **wrong for about 6 in 7** of the volumes that received it (for comparison, only about 11% of all validation volumes are truly normal). But the group isn't random:
+
+| Finding | Normal report | Other reports | |
+|---|---|---|---|
+| Pleural effusion | 2.7% | 15.6% | detected |
+| Cardiomegaly | 3.2% | 13.2% | detected |
+| Interlobular septal thickening | 3.6% | 9.7% | detected |
+| Medical material | 5.1% | 12.0% | detected |
+| Consolidation | 13.2% | 21.1% | detected |
+| Lung opacity | 30.1% | 41.9% | detected |
+| **Lung nodule** | **52.1%** | **42.4%** | **missed** |
+| Peribronchial thickening | 13.4% | 11.1% | missed |
+| Bronchiectasis | 12.0% | 10.5% | missed |
+| Hiatal hernia | 12.9% | 14.0% | missed |
+| Pulmonary fibrotic sequela | 24.7% | 28.2% | missed |
+| Emphysema | 15.7% | 21.1% | weakly detected |
+
+- **Large, high-contrast findings** (effusion, enlarged heart, consolidation, devices) are much rarer in the normal-report group: when they're present, CT-CHAT usually writes an abnormal report.
+- **Small or subtle findings**, above all **lung nodules**, are as common or more common in the normal-report group: CT-CHAT often misses them and writes "no nodular lesion".
+
+**Interpretation:** this fits the resolution of CT-CHAT's input. The encoder turns each scan into a 24×24×24 grid where each patch covers about 15×15×15 mm after resampling, and the projector compresses it further. A few-millimetre nodule is a small part of one patch, while an effusion or cardiomegaly spans many. When nothing abnormal is clearly encoded, the model defaults to the most common report in its training data.
+
+**Consequence for this project:** for lung nodules, the direct question is uninformative (always "yes"), and the generated reports often miss nodules. The CT-CLIP vs CT-CHAT comparison will show this. Both use the same encoder, but CT-CLIP decides from the features directly, while CT-CHAT has to express the finding in generated text.
+
+<details>
+<summary>Commands for the diagnostics</summary>
+
+```bash
+PY=/workspace/home/envs/ctchat/bin/python
+RES=/workspace/data/ctchat_results/valid_fixed_llama8b.jsonl
+
+# 1. report variety
+$PY -c "
+import pandas as pd
+df = pd.read_json('$RES', lines=True); rep = df[df.prompt_id=='report'].answer; vc = rep.value_counts()
+print(rep.nunique(), 'distinct |', vc.iloc[0], 'most common |', vc.head(10).sum(), 'top10 |', (vc==1).sum(), 'single |',
+      rep.str.contains('nodul', case=False).mean().round(3), 'mention nodule')"
+
+# 2a. projector keys
+$PY -c "
+import torch
+sd = torch.load('/workspace/data/models/CT-CHAT/llama_3.1_8b/non_lora_trainables.bin', map_location='cpu')
+m = {(k[11:] if k.startswith('base_model.') else k) for k in sd}
+m = {(k[6:] if k.startswith('model.') else k) for k in m} if any(k.startswith('model.model.') for k in m) else m
+print(sorted(k for k in m if 'mm_projector' in k or 'embed_tokens' in k or 'lm_head' in k))"
+
+# 2b. embedding similarity (20 volumes)
+$PY -c "
+import numpy as np, glob
+f = sorted(glob.glob('/workspace/data/ctchat_work/embeddings/*.npz'))[::150][:20]
+X = np.stack([np.load(x)['arr'].reshape(-1,512).mean(0) for x in f]); X /= np.linalg.norm(X, axis=1, keepdims=True)
+s = (X @ X.T)[~np.eye(len(f), dtype=bool)]; print(s.mean().round(4), s.min().round(4), s.max().round(4))"
+
+# 3. sensitivity test: see /workspace/data/ctchat_results/sensitivity/ (emb/*.npz, report_only.json, sensitivity.jsonl),
+#    run with ctchat_batch.py --embeddings emb --prompts report_only.json --out sensitivity.jsonl
+
+# 4. normal report vs true labels
+$PY - << 'EOF'
+import pandas as pd
+df = pd.read_json("/workspace/data/ctchat_results/valid_fixed_llama8b.jsonl", lines=True)
+rep = df[df.prompt_id == "report"].set_index("volume").answer
+lab = pd.read_csv("<validation labels csv>")
+lab["volume"] = lab["VolumeName"].str.replace(".nii.gz", "", regex=False); lab = lab.set_index("volume")
+F = [c for c in lab.columns if c != "VolumeName"]
+lab["n_abnormal"] = lab[F].sum(axis=1)
+lab["got_normal_report"] = rep.reindex(lab.index) == rep.value_counts().index[0]
+print(lab.groupby("got_normal_report")["n_abnormal"].describe())
+print(lab.groupby("got_normal_report")[F].mean().T.round(3))
+EOF
+```
+</details>
+
+#### Open questions
+
+- [ ] **Training-data bias for the nodule question:** check the share of "yes" answers to nodule questions in `valid_vqa.json`/`train_vqa.json`.
+- [ ] **`valid_fixed` vs original `valid`:** CT-CHAT was trained on embeddings of the original CT-RATE volumes. If `valid_fixed` volumes are oriented differently, inputs differ from training, which could worsen detection of small findings. Test: encode about 20 original `valid` volumes, run CT-CHAT, and compare report variety and accuracy with their `valid_fixed` versions.
+- [ ] **Full scoring:** apply the CT-RATE text classifier to the generated reports (and nodule answers), compute per-finding precision/recall/F1 against the validation labels, and compare lung nodules with CT-CLIP.
 
 ### Chat page (interactive)
 
