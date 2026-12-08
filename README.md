@@ -349,7 +349,7 @@ CT-CHAT ([repo](https://github.com/ibrahimethemhamamci/CT-CHAT)) is the vision-l
 - [x] weights downloaded
 - [x] all 3,035 validation volumes encoded
 - [x] batch inference tested on 2 volumes
-- [ ] full batch run
+- [x] full batch run
 - [ ] scoring
 
 ### Overview of the pipeline
@@ -553,6 +553,111 @@ Add `--limit 2` and a different `--out` for a test run.
 
 The harmless warnings about `temperature`/`top_p` during generation come from Llama's default generation config. Greedy decoding ignores both settings.
 
+### Running CT-CHAT on the full validation set
+
+This runs `scripts/ctchat_batch.py` on every encoded validation volume with both prompts in `scripts/prompts.json`: **3,039 volumes × 2 prompts = 6,078 answers**. It assumes the setup above is done: environment, patch applied, weights downloaded, the `llava-llama3.1-8b-lora` symlink, and all volumes encoded.
+
+#### Time it took
+
+| | |
+|---|---|
+| Hardware | 1× RTX 4090 (GPU 1), fp16, nothing else running on that card |
+| Report prompt | 7.0 s per volume on average (range 3.5–15.1 s), about 252 tokens per report |
+| Nodule prompt | 0.7 s per volume on average (range 0.5–1.3 s), about 16 tokens per answer |
+| **Total** | **about 7.7 s per volume, about 6.5 hours** for 3,039 volumes (plus about 1 minute to load the model) |
+| Run | started 2026-12-07 evening, finished overnight |
+
+Expect it to be slower if another user's job is using the same GPU.
+
+#### 1. Choose a GPU
+
+```bash
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv
+```
+
+The model needs about **17 GB free on one card** (less than about 7,000 MiB used). Free memory on two cards can't be combined. Check that none of your own servers are still holding a card (`ps aux | grep -E "llava.serve|ctchat_batch" | grep -v grep`; stop them with `pkill -f llava.serve`). If neither card has room, wait. `--load-8bit` (about 9 GB) also works, but then use it for the whole run and record it.
+
+#### 2. Start the run
+
+```bash
+cd /workspace/data/ctchat_results
+PY=/workspace/home/envs/ctchat/bin/python
+CUDA_VISIBLE_DEVICES=<GPU> nohup $PY -u /workspace/src/scripts/ctchat_batch.py \
+  --model-path /workspace/data/models/CT-CHAT/llava-llama3.1-8b-lora \
+  --model-base /workspace/data/models/llama-3.1-8b \
+  --embeddings /workspace/data/ctchat_work/embeddings \
+  --prompts    /workspace/src/scripts/prompts.json \
+  --out        /workspace/data/ctchat_results/valid_fixed_llama8b.jsonl \
+  > batch_log.txt 2>&1 &
+```
+
+- `nohup ... &` keeps it running after you disconnect (tmux isn't installed).
+- For a test, add `--limit 2` and use a different `--out` file.
+
+#### 3. Check it started correctly
+
+```bash
+tail -f /workspace/data/ctchat_results/batch_log.txt     # Ctrl+C stops watching, not the job
+```
+
+**A correct start** shows `Loading LLaVA from base model...`, `Loading additional LLaVA weights...`, `Loading LoRA weights...` and `Merging LoRA weights...`, then progress lines such as `[1/6078] valid_1_a_1 report (7.1 s, ~6.5 h left): ...`.
+
+**Stop it (`pkill -f ctchat_batch.py`) and fix the command if you see:**
+
+| Log shows | Cause | Fix |
+|---|---|---|
+| `Merging weights` without "LLaVA"/"LoRA" lines, then `model_kwargs are not used by the model: ['images', 'image_sizes']` | `--model-path` uses the original folder name `llama_3.1_8b`, so it loaded as text-only Llama | use `.../llava-llama3.1-8b-lora` |
+| `Some parameters are on the meta device because they were offloaded to the cpu` | not enough free memory on that GPU; part of the model went to RAM (extremely slow) | use the other card, or wait |
+| `size mismatch for model.embed_tokens.weight` | the CT-CHAT patch isn't applied | `git -C CT-CHAT apply ../patches/ctchat_fixes.patch` |
+
+Warnings about `temperature`/`top_p` are harmless.
+
+#### 4. Monitoring (optional)
+
+- **Progress:** `tail -3 /workspace/data/ctchat_results/batch_log.txt`
+- **GPU log:** records temperature, power and load on both GPUs every 30 s, useful if AXIS03 shuts down again:
+  ```bash
+  nohup nvidia-smi --query-gpu=timestamp,index,temperature.gpu,power.draw,power.limit,utilization.gpu,memory.used,clocks_throttle_reasons.active \
+    --format=csv -l 30 >> /workspace/data/gpu_monitor.csv 2>&1 &
+  ```
+- **Temperature watchdog:** pauses the job at 85 °C and resumes it at 75 °C:
+  `nohup /workspace/src/scripts/gpu_watchdog.sh <GPU> 85 75 > /workspace/data/ctchat_results/watchdog_log.txt 2>&1 &`
+  If you stop the watchdog while the job is paused, resume the job with `pkill -CONT -f ctchat_batch.py`.
+
+#### 5. If it stops (shutdown, container restart, out of memory)
+
+Run **exactly the same command** again. Each answer is saved as soon as it's generated, and on restart the script skips every (volume, prompt) pair already in the output file. The first log line says how many are already saved and how many are left.
+
+#### 6. Check the output when it's done
+
+The log ends with `Done.`. Then:
+
+```bash
+$PY - << 'EOF'
+import pandas as pd
+from transformers import AutoTokenizer
+df = pd.read_json("/workspace/data/ctchat_results/valid_fixed_llama8b.jsonl", lines=True)
+print(len(df), "answers |", df.volume.nunique(), "volumes")
+print(df.prompt_id.value_counts().to_string())
+print("duplicates:", df.duplicated(["volume", "prompt_id"]).sum(),
+      "| empty answers:", (df.answer.str.strip() == "").sum())
+tok = AutoTokenizer.from_pretrained("/workspace/data/models/CT-CHAT/llama_3.1_8b")
+df["tokens"] = df.answer.map(lambda s: len(tok(s, add_special_tokens=False).input_ids))
+print(df.groupby("prompt_id")[["tokens", "seconds"]].describe().round(1).T.to_string())
+print("answers cut off at the 512-token limit:", (df.tokens >= 505).sum())
+EOF
+```
+
+**Output:** `/workspace/data/ctchat_results/valid_fixed_llama8b.jsonl`, one JSON line per answer, with the fields `volume`, `prompt_id`, `prompt`, `answer`, `temperature`, `max_new_tokens`, `precision`, `seconds`.
+
+#### Results of the 2026-12-07 run
+
+- **Complete:** 6,078 answers (3,039 per prompt), no duplicates, no empty answers.
+- **Cut-off reports:** 23/3,039 reports (0.8%) reached the 512-token limit because of repetitive generation (a phrase repeated until the limit, a known failure of greedy decoding). They're kept and scored as generated. A higher limit would only lengthen the loops. The list is in `cut_off_reports.txt`.
+- **Nodule question:** CT-CHAT answered **"Yes"** for **all 3,039 volumes**, with only 16 distinct answers (2,402 identical: "Yes, there are millimetric nonspecific nodules in both lungs."). So it doesn't discriminate between volumes with and without nodules.
+  - Likely cause (to be checked): the VQA questions were generated from each report's content, so nodule questions were mostly asked about scans whose reports mention nodules, and the model learned to answer "yes".
+  - Because of this, the **report-based** nodule label (text classifier applied to the generated report) is used as CT-CHAT's main nodule prediction.
+
 ### Chat page (interactive)
 
 Optional, for trying individual scans. It uses the same GPU memory as batch inference, so don't run both on the same card. Run from `/workspace/src/CT-CHAT` in one terminal (the `ulimit` applies only to processes started from that terminal):
@@ -585,8 +690,3 @@ CUDA_VISIBLE_DEVICES=<free GPU> nohup $PY -m llava.serve.model_worker --host 0.0
 - **AXIS03 shutdowns:** all long jobs are run with `nohup` (tmux isn't installed) and are resumable; rerun the same command. After a shutdown, check the newest `.npz` files load properly before resuming encoding (a file being written at the time can be damaged).
 - **`hf download <repo> <file>` not accepted:** use `huggingface_hub.hf_hub_download` from Python instead (as above).
 
-### Still to do
-
-- [ ] Full batch run on all 3,035 volumes
-- [ ] Score generated reports with the CT-RATE text classifier (18 findings) against the validation labels
-- [ ] Turn nodule answers into yes/no and compare with the lung-nodule label and with CT-CLIP
